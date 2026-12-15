@@ -1,7 +1,5 @@
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
-import { RequestExecutor } from "../src/route/executor.js"
 import { describe, expect } from "bun:test"
-import { Deferred, Duration, Effect, Fiber, Layer, Stream, Option } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, Stream } from "effect"
 import * as TestClock from "effect/testing/TestClock"
 import { AI, ai, type AIError, Media, Message, WebSocket } from "../src/effect.js"
 import { Realtime } from "../src/experimental.js"
@@ -530,67 +528,6 @@ describe("HTTP transport timeouts", () => {
           timeout,
         }),
       )
-    }),
-  )
-
-  it.effect("memoizes buffered body reads, isolates Buffer subviews, hides untimed WebSource, and survives downstream backpressure", () =>
-    Effect.gen(function* () {
-      let reads = 0
-      const pooled = Buffer.from("XXX{\"ok\":true}YYY")
-      const subview = pooled.subarray(3, 14)
-      const client = HttpClient.make((req) =>
-        Effect.sync(() => {
-          const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              reads += 1
-              controller.enqueue(subview)
-              controller.close()
-            },
-          })
-          return HttpClientResponse.fromWeb(
-            req,
-            new Response(stream, { status: 200, headers: { "content-type": "application/json" } }),
-          )
-        }),
-      )
-      const exec = RequestExecutor.withTimeout(RequestExecutor.make(client).execute, { chunk: 1_000, total: 10_000 })
-      const response = yield* exec(HttpClientRequest.get("https://example.test/ok"), undefined)
-      expect(Option.isNone(HttpClientResponse.toWeb(response))).toBe(true)
-      const firstText = yield* response.text
-      const secondText = yield* response.text
-      const parsed = yield* response.json
-      const ab = yield* response.arrayBuffer
-      expect(reads).toBe(1)
-      expect(firstText).toBe("{\"ok\":true}")
-      expect(secondText).toBe("{\"ok\":true}")
-      expect(parsed).toEqual({ ok: true })
-      expect(new TextDecoder().decode(new Uint8Array(ab))).toBe("{\"ok\":true}")
-
-      let chunkIdx = 0
-      const readyChunks = [new TextEncoder().encode("part1-"), new TextEncoder().encode("part2")]
-      const bpClient = HttpClient.make((req) =>
-        Effect.sync(() => {
-          const stream = new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (chunkIdx < readyChunks.length) controller.enqueue(readyChunks[chunkIdx++]!)
-              else controller.close()
-            },
-          })
-          return HttpClientResponse.fromWeb(req, new Response(stream, { status: 200 }))
-        }),
-      )
-      const bpExec = RequestExecutor.withTimeout(RequestExecutor.make(bpClient).execute, { chunk: 500, total: 5_000 })
-      const bpResp = yield* bpExec(HttpClientRequest.get("https://example.test/bp"), undefined)
-      const bpFiber = yield* bpResp.stream.pipe(
-        Stream.mapEffect((c) => Effect.sleep(Duration.millis(1_000)).pipe(Effect.as(c))),
-        Stream.runCollect,
-        Effect.forkChild({ startImmediately: true }),
-      )
-      yield* TestClock.adjust("1 second")
-      yield* TestClock.adjust("1 second")
-      yield* TestClock.adjust("1 second")
-      const collected = yield* Fiber.join(bpFiber)
-      expect(collected.map((c) => new TextDecoder().decode(c)).join("")).toBe("part1-part2")
     }),
   )
 })

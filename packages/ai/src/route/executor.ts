@@ -6,7 +6,6 @@ import {
   HttpClientError,
   HttpClientRequest,
   HttpClientResponse,
-  UrlParams,
 } from "effect/http"
 import { AIError, HttpContext, HttpRateLimitDetails } from "../schema/errors.js"
 import { parseTimeouts, type ClientTls, type RequestTimeout, type Timeouts } from "../schema/options.js"
@@ -194,73 +193,9 @@ const bodyTimeoutError = (
 // A response with one of these statuses has no body to re-wrap.
 const NO_BODY = new Set([101, 204, 205, 304])
 
-const collectBytes = (stream: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>) =>
-  Stream.runCollect(stream).pipe(
-    Effect.map((chunks) => {
-      if (chunks.length === 0) return new Uint8Array(0)
-      if (chunks.length === 1) return chunks[0]!
-      const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
-      const merged = new Uint8Array(total)
-      let offset = 0
-      for (const chunk of chunks) {
-        merged.set(chunk, offset)
-        offset += chunk.byteLength
-      }
-      return merged
-    }),
-  )
-
-const toOwnedArrayBuffer = (buf: Uint8Array): ArrayBuffer => {
-  const isNodeBuffer = typeof Buffer !== "undefined" && Buffer.isBuffer(buf)
-  if (!isNodeBuffer && buf.buffer instanceof ArrayBuffer && buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength) {
-    return buf.buffer
-  }
-  return Uint8Array.from(buf).buffer
-}
-
-const timedBodyStream = (
-  raw: HttpClientResponse.HttpClientResponse,
-  limits: {
-    readonly chunk: Duration.Duration
-    readonly total: Duration.Duration
-    readonly deadline: number | undefined
-  },
-): Stream.Stream<Uint8Array, HttpClientError.HttpClientError> => {
-  const base = raw.stream.pipe(
-    Stream.catchIf(
-      (error) => error.reason._tag === "EmptyBodyError",
-      () => Stream.empty,
-    ),
-  )
-  // Stream.timeoutOrElse arms the chunk deadline only while an upstream pull is pending,
-  // avoiding false timeouts under downstream backpressure while keeping the direct stream path.
-  const perPull = Duration.isFinite(limits.chunk)
-    ? base.pipe(
-        Stream.timeoutOrElse({
-          duration: limits.chunk,
-          orElse: () => Stream.fail(bodyTimeoutError(raw, "chunk", toTimeoutMs(limits.chunk))),
-        }),
-      )
-    : base
-  if (limits.deadline === undefined) return perPull
-  const deadline = limits.deadline
-  return Stream.unwrap(
-    Effect.clockWith((clock) => {
-      const remaining = Math.max(0, deadline - clock.currentTimeMillisUnsafe())
-      const totalError = bodyTimeoutError(raw, "total", toTimeoutMs(limits.total))
-      if (remaining <= 0) return Effect.succeed(Stream.fail(totalError))
-      return Effect.succeed(
-        perPull.pipe(
-          Stream.interruptWhen(clock.sleep(Duration.millis(remaining)).pipe(Effect.andThen(Effect.fail(totalError)))),
-        ),
-      )
-    }),
-  )
-}
-
 /**
  * Re-wraps the body behind the chunk and whole-request limits, so every way of reading it (`stream`, `text`, `json`,
- * `formData`, `urlParamsBody`, ...) fails cleanly once it stalls without double-bridging through extra Web ReadableStreams.
+ * `formData`, ...) fails cleanly once it stalls.
  */
 const withBodyTimeouts = (
   raw: HttpClientResponse.HttpClientResponse,
@@ -272,78 +207,36 @@ const withBodyTimeouts = (
 ): Effect.Effect<HttpClientResponse.HttpClientResponse> => {
   if (NO_BODY.has(raw.status) || (!Duration.isFinite(limits.chunk) && limits.deadline === undefined))
     return Effect.succeed(raw)
-  return Effect.gen(function* () {
-    const stream = timedBodyStream(raw, limits)
-    const bytes = yield* Effect.cached(collectBytes(stream))
-    const text = Effect.map(bytes, (buf) => new TextDecoder().decode(buf))
-    const formData = yield* Effect.cached(
-      Effect.flatMap(
-        bytes,
-        (buf) =>
-          HttpClientResponse.fromWeb(
-            raw.request,
-            new Response(toOwnedArrayBuffer(buf), { status: raw.status, headers: raw.headers }),
-          ).formData,
-      ),
-    )
-    const wrapped: HttpClientResponse.HttpClientResponse = Object.defineProperties(Object.create(raw), {
-      // Do not expose raw's untimed Web Response via HttpClientResponse.toWeb; callers fall back to wrapped.stream.
-      "~effect/http/HttpClientResponse/WebSource": {
-        value: undefined,
-      },
-      stream: {
-        get: () => stream,
-        enumerable: true,
-      },
-      arrayBuffer: {
-        get: () => Effect.map(bytes, toOwnedArrayBuffer),
-        enumerable: true,
-      },
-      text: {
-        get: () => text,
-        enumerable: true,
-      },
-      urlParamsBody: {
-        get: () =>
-          Effect.flatMap(text, (body) =>
-            Effect.try({
-              try: () => UrlParams.fromInput(new URLSearchParams(body)),
-              catch: (cause) =>
-                new HttpClientError.HttpClientError({
-                  reason: new HttpClientError.DecodeError({
-                    request: raw.request,
-                    response: raw,
-                    cause,
-                  }),
-                }),
-            }),
+  const chunked = raw.stream.pipe(
+    Stream.catchIf(
+      (error) => error.reason._tag === "EmptyBodyError",
+      () => Stream.empty,
+    ),
+    Stream.timeoutOrElse({
+      duration: limits.chunk,
+      orElse: () => Stream.fail(bodyTimeoutError(raw, "chunk", toTimeoutMs(limits.chunk))),
+    }),
+  )
+  const deadline = limits.deadline
+  const body =
+    deadline === undefined
+      ? chunked
+      : Stream.unwrap(
+          Effect.map(Clock.currentTimeMillis, (now) =>
+            chunked.pipe(
+              Stream.interruptWhen(
+                Effect.sleep(Duration.millis(Math.max(0, deadline - now))).pipe(
+                  Effect.andThen(Effect.fail(bodyTimeoutError(raw, "total", toTimeoutMs(limits.total)))),
+                ),
+              ),
+            ),
           ),
-        enumerable: true,
-      },
-      json: {
-        get: () =>
-          Effect.flatMap(text, (body) =>
-            Effect.try({
-              try: () => (body === "" ? null : JSON.parse(body)),
-              catch: (cause) =>
-                new HttpClientError.HttpClientError({
-                  reason: new HttpClientError.DecodeError({
-                    request: raw.request,
-                    response: raw,
-                    cause,
-                  }),
-                }),
-            }),
-          ),
-        enumerable: true,
-      },
-      formData: {
-        get: () => formData,
-        enumerable: true,
-      },
-    })
-    return wrapped
-  })
+        )
+  return Stream.toReadableStreamEffect(body).pipe(
+    Effect.map((readable) =>
+      HttpClientResponse.fromWeb(raw.request, new Response(readable, { status: raw.status, headers: raw.headers })),
+    ),
+  )
 }
 
 /** The executor over `http`. */
