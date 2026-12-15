@@ -24,7 +24,7 @@ use crate::protocols::openai_freeform::{self, CustomToolSpec};
 use crate::protocols::prepare::apply_cache_policy;
 use crate::protocols::shared::{
     CacheControlBudget, apply_openai_request_ttl, flatten_tools, join_text, json_number_f64,
-    prompt_cache_key, sum_tokens, tool_call_from_json_text, tool_result_text,
+    prompt_cache_key, subtract_tokens, sum_tokens, tool_call_from_json_text, tool_result_text,
     wrapped_system_update,
 };
 use crate::protocols::shared::{places_markers, request_ttl};
@@ -642,13 +642,7 @@ fn lower_messages(
         .require_assistant_after_tool
         .unwrap_or(is_mistral);
 
-    let is_gateway_non_native_system = is_mistral
-        || model_lower.contains("ministral")
-        || model_lower.contains("claude")
-        || model_lower.contains("gemini")
-        || model_lower.contains("gemma");
-    let native_mid_turn_system =
-        request.model.capabilities().system_updates == Some(true) && !is_gateway_non_native_system;
+    let native_mid_turn_system = request.model.capabilities().system_updates == Some(true);
 
     let mut pending_attachments: Vec<Value> = Vec::new();
     let mut pending_tool_calls: HashSet<String> = HashSet::new();
@@ -2801,8 +2795,9 @@ fn map_finish_reason(raw: &str, body: &str) -> Result<FinishDetails> {
 }
 
 fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Option<f64>) -> Usage {
+    let input = obj.get("prompt_tokens").and_then(Value::as_u64);
     let completion = obj.get("completion_tokens").and_then(Value::as_u64);
-    let raw_cached = obj
+    let cached = obj
         .get("prompt_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| d.get("cached_tokens"))
@@ -2810,7 +2805,7 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         .or_else(|| obj.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
         .or_else(|| obj.get("cached_tokens").and_then(Value::as_u64))
         .or_else(|| obj.get("cache_read_input_tokens").and_then(Value::as_u64));
-    let raw_cache_write = obj
+    let cache_write = obj
         .get("prompt_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| {
@@ -2821,23 +2816,7 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         .or_else(|| {
             obj.get("cache_created_input_tokens")
                 .and_then(Value::as_u64)
-        })
-        .or_else(|| {
-            obj.get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-        })
-        .or_else(|| obj.get("cache_write_input_tokens").and_then(Value::as_u64));
-    let miss = obj.get("prompt_cache_miss_tokens").and_then(Value::as_u64);
-    let breakdown = super::shared::resolve_input_cache_breakdown(
-        obj.get("prompt_tokens").and_then(Value::as_u64),
-        raw_cached,
-        raw_cache_write,
-        miss,
-    );
-    let input = breakdown.input;
-    let cached = breakdown.cached;
-    let cache_write = breakdown.cache_write;
-    let non_cached = breakdown.non_cached;
+        });
     let reasoning = obj
         .get("completion_tokens_details")
         .and_then(Value::as_object)
@@ -2851,6 +2830,7 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         }
         _ => completion,
     };
+    let non_cached = subtract_tokens(input, sum_tokens(cached, cache_write));
     let total = reported_total.or_else(|| sum_tokens(input, output));
     let cost = obj
         .get("cost")

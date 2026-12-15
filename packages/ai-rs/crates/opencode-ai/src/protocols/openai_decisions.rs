@@ -16,7 +16,8 @@ use crate::media::decision::{
     DecisionQuestion, DecisionRequest, DecisionResponse, ScoreProbability,
 };
 use crate::protocols::shared::{
-    media_reference, merge_json_records, total_tokens, validate_probability,
+    media_reference, merge_json_records, subtract_tokens, sum_tokens, total_tokens,
+    validate_probability,
 };
 use crate::schema::events::Usage;
 use crate::schema::media::MediaKind;
@@ -360,18 +361,25 @@ fn encode_question(question: &DecisionQuestion) -> Value {
 }
 
 fn map_responses_usage(raw: &Map<String, Value>, metadata_key: &str) -> Usage {
-    let breakdown = super::shared::extract_responses_input_breakdown(raw);
-    let input_tokens = breakdown.input;
-    let cached = breakdown.cached;
-    let cache_write = breakdown.cache_write;
-    let non_cached = breakdown.non_cached;
+    let input_tokens = raw.get("input_tokens").and_then(Value::as_u64);
     let output_tokens = raw.get("output_tokens").and_then(Value::as_u64);
     let reported_total = raw.get("total_tokens").and_then(Value::as_u64);
+    let cached = raw
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let cache_write = raw
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(Value::as_u64);
     let reasoning = raw
         .get("output_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64);
+    let non_cached = subtract_tokens(input_tokens, sum_tokens(cached, cache_write));
 
     let mut native = BTreeMap::new();
     native.insert(metadata_key.to_owned(), raw.clone());

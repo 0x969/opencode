@@ -17,8 +17,8 @@ use crate::error::{AiError, AiErrorReason, ProviderProblem, Result};
 use crate::protocols::openai_freeform::{self, CustomToolSpec};
 use crate::protocols::responses_reasoning::{Channel, ReasoningText};
 use crate::protocols::shared::{
-    flatten_tools, join_text, json_number_f64, prompt_cache_key, reported_billing, sum_tokens,
-    tool_call_from_json_text, tool_result_text,
+    flatten_tools, join_text, json_number_f64, prompt_cache_key, reported_billing, subtract_tokens,
+    sum_tokens, tool_call_from_json_text, tool_result_text,
 };
 use crate::schema::events::{
     EventStream, FinishEvent, RawEvent, ReasoningDeltaEvent, ReasoningEndEvent,
@@ -2423,17 +2423,24 @@ fn map_usage(
     response_val: Option<&Value>,
 ) -> Option<Usage> {
     let obj = value.as_object()?;
+    let input = obj.get("input_tokens").and_then(Value::as_u64);
     let output = obj.get("output_tokens").and_then(Value::as_u64);
-    let breakdown = super::shared::extract_responses_input_breakdown(obj);
-    let input = breakdown.input;
-    let cached = breakdown.cached;
-    let cache_write = breakdown.cache_write;
-    let non_cached = breakdown.non_cached;
+    let cached = obj
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let cache_write = obj
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("cache_write_tokens"))
+        .and_then(Value::as_u64);
     let reasoning = obj
         .get("output_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64);
+    let non_cached = subtract_tokens(input, sum_tokens(cached, cache_write));
     let total = obj
         .get("total_tokens")
         .and_then(Value::as_u64)

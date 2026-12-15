@@ -22,7 +22,7 @@ import {
 } from "../schema/index.js"
 import { reportedCode } from "../utils/provider-codes.js"
 import { classifyProviderFailure } from "../provider-error.js"
-import { type JsonObject, lenient, optionalNull, ProviderShared } from "./shared.js"
+import { type JsonObject, optionalNull, ProviderShared } from "./shared.js"
 import { explicitCache, placesMarkers, requestTTL } from "../cache-policy.js"
 import * as Cache from "./utils/cache.js"
 import { resolveParallelToolCalls } from "./open-responses.js"
@@ -204,22 +204,18 @@ export const OpenAIChatUsage = Schema.StructWithRest(
     prompt_tokens: optionalNull(Schema.Number),
     completion_tokens: optionalNull(Schema.Number),
     total_tokens: optionalNull(Schema.Number),
-    // Provider-specific cache accounting fields (decoded leniently so non-standard provider types never break a stream).
-    cached_tokens: lenient(Schema.NullOr(Schema.Number)),
-    prompt_cache_hit_tokens: lenient(Schema.NullOr(Schema.Number)),
-    prompt_cache_miss_tokens: lenient(Schema.NullOr(Schema.Number)),
-    cache_read_input_tokens: lenient(Schema.NullOr(Schema.Number)),
-    cache_created_input_tokens: lenient(Schema.NullOr(Schema.Number)),
-    cache_creation_input_tokens: lenient(Schema.NullOr(Schema.Number)),
-    cache_write_input_tokens: lenient(Schema.NullOr(Schema.Number)),
+    // Provider-specific cache accounting fields.
+    cached_tokens: optionalNull(Schema.Number),
+    prompt_cache_hit_tokens: optionalNull(Schema.Number),
+    cache_read_input_tokens: optionalNull(Schema.Number),
+    cache_created_input_tokens: optionalNull(Schema.Number),
     // GitHub Copilot reports reasoning at the top level instead of in `completion_tokens_details`.
-    reasoning_tokens: lenient(Schema.NullOr(Schema.Number)),
+    reasoning_tokens: optionalNull(Schema.Number),
     prompt_tokens_details: optionalNull(
       Schema.StructWithRest(
         Schema.Struct({
-          cached_tokens: lenient(Schema.NullOr(Schema.Number)),
-          cache_write_tokens: lenient(Schema.NullOr(Schema.Number)),
-          cache_creation_input_tokens: lenient(Schema.NullOr(Schema.Number)),
+          cached_tokens: optionalNull(Schema.Number),
+          cache_write_tokens: optionalNull(Schema.Number),
         }),
         [Schema.Record(Schema.String, Schema.Unknown)],
       ),
@@ -691,15 +687,8 @@ const lowerMessages = Effect.fnUntraced(function* (
       request.model.api.baseURL?.toLowerCase().includes("deepseek.com") ||
       modelID.includes("deepseek"))
   const reasoningField = request.model.compatibility?.reasoningField
-  const mistral = ["mistral", "ministral", "devstral", "codestral", "pixtral", "mixtral"].some((family) =>
-    modelID.includes(family),
-  )
-  // Gateway-routed Claude/Gemini/Mistral Chat Completions endpoints either reject mid-conversation
-  // role:"system" (Mistral 400) or hoist it into top-level system instructions, busting prompt cache.
-  const nativeMidTurnSystem =
-    request.model.capabilities?.systemUpdates === true &&
-    !mistral &&
-    !["claude", "gemini", "gemma"].some((family) => modelID.includes(family))
+  const mistral = ["mistral", "devstral", "codestral", "pixtral", "mixtral"].some((family) => modelID.includes(family))
+  const nativeMidTurnSystem = request.model.capabilities?.systemUpdates === true
   const lowering = {
     ...options,
     metadataKey: request.model.api.metadataKey ?? request.model.provider,
@@ -1060,25 +1049,16 @@ const mapFinishReason = Effect.fnUntraced(function* (event: OpenAIChatEvent, rea
 // DigitalOcean uses top-level `cache_read_input_tokens` / `cache_created_input_tokens`.
 const mapUsage = (usage: OpenAIChatEvent["usage"], metadataKey: string, frame: OpenAIChatEvent): Usage | undefined => {
   if (!usage) return undefined
+  const input = usage.prompt_tokens ?? undefined
   const completion = usage.completion_tokens ?? undefined
-  const { input, cached, cacheWrite, nonCached } = ProviderShared.resolveInputCacheBreakdown({
-    input: usage.prompt_tokens,
-    cached:
-      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cached_tokens) ??
-      ProviderShared.nonNegativeToken(usage.prompt_cache_hit_tokens) ??
-      ProviderShared.nonNegativeToken(usage.cached_tokens) ??
-      ProviderShared.nonNegativeToken(usage.cache_read_input_tokens),
-    cacheWrite:
-      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cache_write_tokens) ??
-      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cache_creation_input_tokens) ??
-      ProviderShared.nonNegativeToken(usage.cache_created_input_tokens) ??
-      ProviderShared.nonNegativeToken(usage.cache_creation_input_tokens) ??
-      ProviderShared.nonNegativeToken(usage.cache_write_input_tokens),
-    miss: usage.prompt_cache_miss_tokens,
-  })
-  const reasoning =
-    ProviderShared.nonNegativeToken(usage.completion_tokens_details?.reasoning_tokens) ??
-    ProviderShared.nonNegativeToken(usage.reasoning_tokens)
+  const cached =
+    usage.prompt_tokens_details?.cached_tokens ??
+    usage.prompt_cache_hit_tokens ??
+    usage.cached_tokens ??
+    usage.cache_read_input_tokens ??
+    undefined
+  const cacheWrite = usage.prompt_tokens_details?.cache_write_tokens ?? usage.cache_created_input_tokens ?? undefined
+  const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens ?? undefined
   // Copilot's Gemini counts reasoning beside `completion_tokens` rather than inside it; the total tells which.
   const output =
     completion !== undefined &&
@@ -1086,6 +1066,7 @@ const mapUsage = (usage: OpenAIChatEvent["usage"], metadataKey: string, frame: O
     usage.total_tokens === ProviderShared.sumTokens(input, completion, reasoning)
       ? completion + reasoning
       : completion
+  const nonCached = ProviderShared.subtractTokens(input, ProviderShared.sumTokens(cached, cacheWrite))
   return new Usage({
     inputTokens: input,
     outputTokens: output,

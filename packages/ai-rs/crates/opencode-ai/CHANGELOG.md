@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- **OpenAI Chat & Responses cache parity:** native Chat Completions models with `capabilities.system_updates == Some(true)` (such as DeepSeek V4.1-Flash and DeepSeek V4-Pro) emit mid-conversation system updates as standalone `role: "system"` messages (preserving prefix caches without splitting tool calls), and Chat + Responses usage mapping (including OpenAI Responses and Decisions) parses `prompt_cache_miss_tokens` / `cache_creation_input_tokens` with safe nonnegative clamping.
+- **OpenAI Chat `system_updates`:** Chat Completions models declaring `capabilities.system_updates == Some(true)` (such as DeepSeek V4.1-Flash and DeepSeek V4-Pro) now emit mid-conversation system updates as standalone `role: "system"` messages (preserving prefix caches and deferring updates across pending tool calls).
 
 ### Fixed
 

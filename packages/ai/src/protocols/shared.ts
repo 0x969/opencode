@@ -585,34 +585,4 @@ export function compressBodyAsync(
   })
 }
 
-export const nonNegativeToken = (value: number | null | undefined): number | undefined =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined
-
-export const resolveInputCacheBreakdown = (parts: {
-  readonly input?: number | null
-  readonly cached?: number | null
-  readonly cacheWrite?: number | null
-  readonly miss?: number | null
-}) => {
-  const reportedInput = nonNegativeToken(parts.input)
-  const rawCached = nonNegativeToken(parts.cached)
-  const rawCacheWrite = nonNegativeToken(parts.cacheWrite)
-  const miss = nonNegativeToken(parts.miss)
-  const input = reportedInput ?? (miss !== undefined ? sumTokens(rawCached, miss) : undefined)
-  const cached =
-    rawCached !== undefined
-      ? input !== undefined
-        ? Math.min(rawCached, input)
-        : rawCached
-      : input !== undefined && miss !== undefined
-        ? Math.max(0, input - miss)
-        : undefined
-  const cacheWrite =
-    rawCacheWrite !== undefined && input !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, input - (cached ?? 0)))
-      : rawCacheWrite
-  const nonCached = subtractTokens(input, sumTokens(cached, cacheWrite)) ?? miss
-  return { input, cached, cacheWrite, nonCached }
-}
-
 export * as ProviderShared from "./shared.js"
