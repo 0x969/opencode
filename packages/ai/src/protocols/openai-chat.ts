@@ -1,4 +1,4 @@
-import { Effect, Option, Schema } from "effect"
+import { Effect, Option, Schema, SchemaGetter, SchemaIssue } from "effect"
 import { Tool } from "@opencode/schema/tool"
 import { Api } from "../api.js"
 import { Framing } from "../route/framing.js"
@@ -22,7 +22,7 @@ import {
 } from "../schema/index.js"
 import { reportedCode } from "../utils/provider-codes.js"
 import { classifyProviderFailure } from "../provider-error.js"
-import { type JsonObject, optionalNull, ProviderShared } from "./shared.js"
+import { type JsonObject, lenient, optionalNull, ProviderShared } from "./shared.js"
 import { explicitCache, placesMarkers, requestTTL } from "../cache-policy.js"
 import * as Cache from "./utils/cache.js"
 import { resolveParallelToolCalls } from "./open-responses.js"
@@ -204,18 +204,22 @@ export const OpenAIChatUsage = Schema.StructWithRest(
     prompt_tokens: optionalNull(Schema.Number),
     completion_tokens: optionalNull(Schema.Number),
     total_tokens: optionalNull(Schema.Number),
-    // Provider-specific cache accounting fields.
-    cached_tokens: optionalNull(Schema.Number),
-    prompt_cache_hit_tokens: optionalNull(Schema.Number),
-    cache_read_input_tokens: optionalNull(Schema.Number),
-    cache_created_input_tokens: optionalNull(Schema.Number),
+    // Provider-specific cache accounting fields (decoded leniently so non-standard provider types never break a stream).
+    cached_tokens: lenient(Schema.NullOr(Schema.Number)),
+    prompt_cache_hit_tokens: lenient(Schema.NullOr(Schema.Number)),
+    prompt_cache_miss_tokens: lenient(Schema.NullOr(Schema.Number)),
+    cache_read_input_tokens: lenient(Schema.NullOr(Schema.Number)),
+    cache_created_input_tokens: lenient(Schema.NullOr(Schema.Number)),
+    cache_creation_input_tokens: lenient(Schema.NullOr(Schema.Number)),
+    cache_write_input_tokens: lenient(Schema.NullOr(Schema.Number)),
     // GitHub Copilot reports reasoning at the top level instead of in `completion_tokens_details`.
-    reasoning_tokens: optionalNull(Schema.Number),
+    reasoning_tokens: lenient(Schema.NullOr(Schema.Number)),
     prompt_tokens_details: optionalNull(
       Schema.StructWithRest(
         Schema.Struct({
-          cached_tokens: optionalNull(Schema.Number),
-          cache_write_tokens: optionalNull(Schema.Number),
+          cached_tokens: lenient(Schema.NullOr(Schema.Number)),
+          cache_write_tokens: lenient(Schema.NullOr(Schema.Number)),
+          cache_creation_input_tokens: lenient(Schema.NullOr(Schema.Number)),
         }),
         [Schema.Record(Schema.String, Schema.Unknown)],
       ),
@@ -292,7 +296,64 @@ export const OpenAIChatEvent = Schema.StructWithRest(
 )
 export type OpenAIChatEvent = Schema.Schema.Type<typeof OpenAIChatEvent>
 const DONE = "[DONE]" as const
-const OpenAIChatStreamEvent = Schema.Union([Schema.Literal(DONE), Protocol.jsonEvent(OpenAIChatEvent)])
+const decodeOpenAIChatEventEffect = Schema.decodeUnknownEffect(OpenAIChatEvent)
+
+const isNullableString = (v: unknown) => v === undefined || v === null || typeof v === "string"
+
+// Fast-path validation for the 99% streaming delta chunk shape (text/reasoning chunks without usage/error/tool_calls),
+// bypassing nested StructWithRest unknown-key cloning on every token while falling back to the full schema for anything else.
+const isFastDeltaEvent = (value: unknown): value is OpenAIChatEvent => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
+  const obj = value as Record<string, unknown>
+  if (obj.usage != null || obj.error != null) return false
+  const choices = obj.choices
+  if (choices === undefined || choices === null) return true
+  if (!Array.isArray(choices)) return false
+  for (let i = 0; i < choices.length; i++) {
+    const choice = choices[i]
+    if (choice === null || typeof choice !== "object" || Array.isArray(choice)) return false
+    const c = choice as Record<string, unknown>
+    if (c.usage != null) return false
+    if (!isNullableString(c.finish_reason) || !isNullableString(c.native_finish_reason)) return false
+    const delta = c.delta
+    if (delta === undefined || delta === null) continue
+    if (typeof delta !== "object" || Array.isArray(delta)) return false
+    const d = delta as Record<string, unknown>
+    if (d.tool_calls != null) return false
+    if (
+      !isNullableString(d.content) ||
+      !isNullableString(d.refusal) ||
+      !isNullableString(d.reasoning_content) ||
+      !isNullableString(d.reasoning) ||
+      !isNullableString(d.reasoning_text) ||
+      !isNullableString(d.reasoning_opaque)
+    )
+      return false
+  }
+  return true
+}
+
+const OpenAIChatStreamEventTarget = Schema.declare<OpenAIChatEvent | typeof DONE>(
+  (input): input is OpenAIChatEvent | typeof DONE =>
+    input === DONE || (typeof input === "object" && input !== null && !Array.isArray(input)),
+)
+
+const OpenAIChatStreamEvent: Schema.Codec<OpenAIChatEvent | typeof DONE, string> = Schema.String.pipe(
+  Schema.decodeTo(OpenAIChatStreamEventTarget, {
+    decode: SchemaGetter.transformEffect((frame: string): Effect.Effect<OpenAIChatEvent | typeof DONE, SchemaIssue.Issue> => {
+      if (frame === DONE) return Effect.succeed(DONE)
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(frame)
+      } catch (cause) {
+        return Effect.fail(new SchemaIssue.InvalidValue({ message: String(cause) }, frame))
+      }
+      if (isFastDeltaEvent(parsed)) return Effect.succeed(parsed)
+      return decodeOpenAIChatEventEffect(parsed).pipe(Effect.mapError((error) => error.issue))
+    }),
+    encode: SchemaGetter.transform((event) => (event === DONE ? DONE : JSON.stringify(event))),
+  }),
+)
 
 interface PendingToolDelta {
   readonly id?: string
@@ -630,7 +691,15 @@ const lowerMessages = Effect.fnUntraced(function* (
       request.model.api.baseURL?.toLowerCase().includes("deepseek.com") ||
       modelID.includes("deepseek"))
   const reasoningField = request.model.compatibility?.reasoningField
-  const mistral = ["mistral", "devstral", "codestral", "pixtral", "mixtral"].some((family) => modelID.includes(family))
+  const mistral = ["mistral", "ministral", "devstral", "codestral", "pixtral", "mixtral"].some((family) =>
+    modelID.includes(family),
+  )
+  // Gateway-routed Claude/Gemini/Mistral Chat Completions endpoints either reject mid-conversation
+  // role:"system" (Mistral 400) or hoist it into top-level system instructions, busting prompt cache.
+  const nativeMidTurnSystem =
+    request.model.capabilities?.systemUpdates === true &&
+    !mistral &&
+    !["claude", "gemini", "gemma"].some((family) => modelID.includes(family))
   const lowering = {
     ...options,
     metadataKey: request.model.api.metadataKey ?? request.model.provider,
@@ -653,14 +722,48 @@ const lowerMessages = Effect.fnUntraced(function* (
       messages.push({ role: "assistant", content: "Done." })
   }
   const pendingAttachments: OpenAIChatUserContent[] = []
+  const pendingToolCalls = new Set<string>()
+  const pendingSystemUpdates: OpenAIChatMessage[] = []
   const flushAttachments = () => {
     if (pendingAttachments.length === 0) return
     bridgeTools()
     messages.push({ role: "user", content: pendingAttachments.splice(0) })
   }
+  const flushSystemUpdates = () => {
+    if (pendingSystemUpdates.length === 0) return
+    flushAttachments()
+    bridgeTools()
+    messages.push(...pendingSystemUpdates.splice(0))
+  }
   for (const message of request.messages) {
+    if (message.role !== "tool" && message.role !== "system") {
+      pendingToolCalls.clear()
+      flushSystemUpdates()
+    }
     if (message.role === "user") bridgeTools()
     if (message.role === "system") {
+      if (nativeMidTurnSystem) {
+        const parts = yield* ProviderShared.systemUpdateText("OpenAI Chat", message)
+        const lowered: OpenAIChatMessage =
+          parts.some((part) => part.cache !== undefined) && options.cacheControl !== undefined
+            ? {
+                role: "system",
+                content: parts.map((part) => ({
+                  type: "text",
+                  text: part.text,
+                  cache_control: options.cacheControl?.(part.cache),
+                })),
+              }
+            : { role: "system", content: ProviderShared.joinText(parts) }
+        if (pendingToolCalls.size > 0) {
+          pendingSystemUpdates.push(lowered)
+        } else {
+          flushAttachments()
+          bridgeTools()
+          messages.push(lowered)
+        }
+        continue
+      }
       const part = yield* ProviderShared.wrappedSystemUpdate("OpenAI Chat", message)
       const cacheControl = options.cacheControl?.(part.cache)
       if (pendingAttachments.length > 0) {
@@ -706,11 +809,21 @@ const lowerMessages = Effect.fnUntraced(function* (
       const lowered = yield* lowerToolMessages(message, lowering)
       messages.push(...lowered.messages)
       pendingAttachments.push(...lowered.attachments)
+      for (const part of message.content) {
+        if (part.type === "tool-result") pendingToolCalls.delete(part.id)
+      }
+      if (pendingToolCalls.size === 0) flushSystemUpdates()
       continue
     }
     flushAttachments()
+    if (message.role === "assistant") {
+      for (const part of message.content) {
+        if (part.type === "tool-call") pendingToolCalls.add(part.id)
+      }
+    }
     messages.push(...(yield* lowerMessage(message, reasoningField, requireReasoning, lowering)))
   }
+  flushSystemUpdates()
   flushAttachments()
   return messages
 })
@@ -947,16 +1060,25 @@ const mapFinishReason = Effect.fnUntraced(function* (event: OpenAIChatEvent, rea
 // DigitalOcean uses top-level `cache_read_input_tokens` / `cache_created_input_tokens`.
 const mapUsage = (usage: OpenAIChatEvent["usage"], metadataKey: string, frame: OpenAIChatEvent): Usage | undefined => {
   if (!usage) return undefined
-  const input = usage.prompt_tokens ?? undefined
   const completion = usage.completion_tokens ?? undefined
-  const cached =
-    usage.prompt_tokens_details?.cached_tokens ??
-    usage.prompt_cache_hit_tokens ??
-    usage.cached_tokens ??
-    usage.cache_read_input_tokens ??
-    undefined
-  const cacheWrite = usage.prompt_tokens_details?.cache_write_tokens ?? usage.cache_created_input_tokens ?? undefined
-  const reasoning = usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens ?? undefined
+  const { input, cached, cacheWrite, nonCached } = ProviderShared.resolveInputCacheBreakdown({
+    input: usage.prompt_tokens,
+    cached:
+      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cached_tokens) ??
+      ProviderShared.nonNegativeToken(usage.prompt_cache_hit_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cached_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_read_input_tokens),
+    cacheWrite:
+      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cache_write_tokens) ??
+      ProviderShared.nonNegativeToken(usage.prompt_tokens_details?.cache_creation_input_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_created_input_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_creation_input_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_write_input_tokens),
+    miss: usage.prompt_cache_miss_tokens,
+  })
+  const reasoning =
+    ProviderShared.nonNegativeToken(usage.completion_tokens_details?.reasoning_tokens) ??
+    ProviderShared.nonNegativeToken(usage.reasoning_tokens)
   // Copilot's Gemini counts reasoning beside `completion_tokens` rather than inside it; the total tells which.
   const output =
     completion !== undefined &&
@@ -964,7 +1086,6 @@ const mapUsage = (usage: OpenAIChatEvent["usage"], metadataKey: string, frame: O
     usage.total_tokens === ProviderShared.sumTokens(input, completion, reasoning)
       ? completion + reasoning
       : completion
-  const nonCached = ProviderShared.subtractTokens(input, ProviderShared.sumTokens(cached, cacheWrite))
   return new Usage({
     inputTokens: input,
     outputTokens: output,
@@ -984,8 +1105,9 @@ const toolIndexByID = (
   id: string | undefined,
 ) => {
   if (!id) return undefined
-  const entry = Object.entries({ ...pendingTools, ...tools }).find(([, tool]) => tool?.id === id)
-  return entry ? Number(entry[0]) : undefined
+  for (const key in tools) if (tools[key]?.id === id) return Number(key)
+  for (const key in pendingTools) if (pendingTools[key]?.id === id) return Number(key)
+  return undefined
 }
 
 const reasoningDelta = (
@@ -1160,20 +1282,35 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
     const detailDelta = Array.isArray(delta?.reasoning_details)
       ? knownReasoningDetails(delta.reasoning_details)
       : undefined
-    if (detailDelta !== undefined) appendReasoningDetails(state.reasoningDetails, detailDelta)
+    let reasoningDetails = state.reasoningDetails
+    if (detailDelta !== undefined) {
+      reasoningDetails = [...state.reasoningDetails]
+      appendReasoningDetails(reasoningDetails, detailDelta)
+    }
     const reasoningDetailsObserved = state.reasoningDetailsObserved || detailDelta !== undefined
     const reasoningOpaque = delta?.reasoning_opaque || state.reasoningOpaque
-    const deltaMetadata = reasoningMetadata(state.metadataKey, reasoningField)
     const text = detailDelta?.length
       ? (detailText(detailDelta, reasoningTextObserved) ?? reasoning?.text)
       : reasoning?.text
-    if (text !== undefined) lifecycle = Lifecycle.reasoningDelta(lifecycle, events, "reasoning-0", text, deltaMetadata)
+    if (text !== undefined)
+      lifecycle = Lifecycle.reasoningDelta(
+        lifecycle,
+        events,
+        "reasoning-0",
+        text,
+        reasoningMetadata(state.metadataKey, reasoningField),
+      )
     else if (
       (reasoningDetailsObserved || reasoningOpaque !== undefined) &&
       !lifecycle.reasoning.has("reasoning-0") &&
       (Boolean(delta?.content) || Boolean(delta?.refusal) || toolDeltas.length > 0)
     )
-      lifecycle = Lifecycle.reasoningStart(lifecycle, events, "reasoning-0", deltaMetadata)
+      lifecycle = Lifecycle.reasoningStart(
+        lifecycle,
+        events,
+        "reasoning-0",
+        reasoningMetadata(state.metadataKey, reasoningField),
+      )
     const reasoningEmitted = state.reasoningEmitted || lifecycle.reasoning.has("reasoning-0")
 
     // Reasoning is one response-wide channel: it stays open alongside text and
@@ -1269,7 +1406,7 @@ const step = (state: ParserState, event: OpenAIChatEvent) =>
         lifecycle,
         reasoningField,
         reasoningTextObserved,
-        reasoningDetails: state.reasoningDetails,
+        reasoningDetails,
         reasoningDetailsObserved,
         reasoningOpaque,
         reasoningEmitted,

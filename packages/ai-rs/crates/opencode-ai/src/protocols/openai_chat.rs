@@ -6,6 +6,7 @@
 //! and OpenCode Zen/Go Chat routes.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use crate::protocols::openai_freeform::{self, CustomToolSpec};
 use crate::protocols::prepare::apply_cache_policy;
 use crate::protocols::shared::{
     CacheControlBudget, apply_openai_request_ttl, flatten_tools, join_text, json_number_f64,
-    prompt_cache_key, subtract_tokens, sum_tokens, tool_call_from_json_text, tool_result_text,
+    prompt_cache_key, sum_tokens, tool_call_from_json_text, tool_result_text,
     wrapped_system_update,
 };
 use crate::protocols::shared::{places_markers, request_ttl};
@@ -641,7 +642,17 @@ fn lower_messages(
         .require_assistant_after_tool
         .unwrap_or(is_mistral);
 
+    let is_gateway_non_native_system = is_mistral
+        || model_lower.contains("ministral")
+        || model_lower.contains("claude")
+        || model_lower.contains("gemini")
+        || model_lower.contains("gemma");
+    let native_mid_turn_system =
+        request.model.capabilities().system_updates == Some(true) && !is_gateway_non_native_system;
+
     let mut pending_attachments: Vec<Value> = Vec::new();
+    let mut pending_tool_calls: HashSet<String> = HashSet::new();
+    let mut pending_system_updates: Vec<Value> = Vec::new();
     let bridge_tools = |msgs: &mut Vec<Value>| {
         if require_assistant_after_tool
             && msgs
@@ -661,13 +672,63 @@ fn lower_messages(
         let parts = std::mem::take(pending);
         msgs.push(json!({ "role": "user", "content": parts }));
     };
+    let flush_system_updates =
+        |msgs: &mut Vec<Value>, attachments: &mut Vec<Value>, sys_updates: &mut Vec<Value>| {
+            if sys_updates.is_empty() {
+                return;
+            }
+            flush_attachments(msgs, attachments);
+            bridge_tools(msgs);
+            msgs.append(sys_updates);
+        };
 
     for message in &request.messages {
+        if !matches!(message, Message::Tool(_) | Message::System(_)) {
+            pending_tool_calls.clear();
+            flush_system_updates(
+                &mut out,
+                &mut pending_attachments,
+                &mut pending_system_updates,
+            );
+        }
         if matches!(message, Message::User(_)) {
             bridge_tools(&mut out);
         }
         match message {
             Message::System(sys) => {
+                if native_mid_turn_system {
+                    let has_cache = sys.content.iter().any(|p| p.cache.is_some());
+                    let lowered = if has_cache && cache_budget.is_some() {
+                        let parts: Vec<Value> = sys
+                            .content
+                            .iter()
+                            .map(|p| {
+                                let mut obj = Map::new();
+                                obj.insert("type".into(), Value::String("text".into()));
+                                obj.insert("text".into(), Value::String(p.text.clone()));
+                                if let Some(cc) = cache_budget
+                                    .as_deref_mut()
+                                    .and_then(|b| b.take(p.cache.as_ref()))
+                                {
+                                    obj.insert("cache_control".into(), cc);
+                                }
+                                Value::Object(obj)
+                            })
+                            .collect();
+                        json!({ "role": "system", "content": parts })
+                    } else {
+                        let text = join_text(sys.content.iter().map(|p| p.text.as_str()));
+                        json!({ "role": "system", "content": text })
+                    };
+                    if !pending_tool_calls.is_empty() {
+                        pending_system_updates.push(lowered);
+                    } else {
+                        flush_attachments(&mut out, &mut pending_attachments);
+                        bridge_tools(&mut out);
+                        out.push(lowered);
+                    }
+                    continue;
+                }
                 let part = wrapped_system_update(sys);
                 let cache_ctrl = cache_budget
                     .as_deref_mut()
@@ -804,6 +865,7 @@ fn lower_messages(
                         }
                         AssistantContentPart::Reasoning(r) => reasoning_parts.push(r),
                         AssistantContentPart::ToolCall(call) => {
+                            pending_tool_calls.insert(call.id.clone());
                             tool_calls.push(lower_tool_call(
                                 call,
                                 metadata_key,
@@ -918,6 +980,7 @@ fn lower_messages(
             }
             Message::Tool(tool_msg) => {
                 for part in &tool_msg.content {
+                    pending_tool_calls.remove(&part.id);
                     lower_tool_result(
                         part,
                         &normalize_id,
@@ -927,9 +990,21 @@ fn lower_messages(
                         hooks,
                     )?;
                 }
+                if pending_tool_calls.is_empty() {
+                    flush_system_updates(
+                        &mut out,
+                        &mut pending_attachments,
+                        &mut pending_system_updates,
+                    );
+                }
             }
         }
     }
+    flush_system_updates(
+        &mut out,
+        &mut pending_attachments,
+        &mut pending_system_updates,
+    );
     flush_attachments(&mut out, &mut pending_attachments);
     Ok(out)
 }
@@ -2726,9 +2801,8 @@ fn map_finish_reason(raw: &str, body: &str) -> Result<FinishDetails> {
 }
 
 fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Option<f64>) -> Usage {
-    let input = obj.get("prompt_tokens").and_then(Value::as_u64);
     let completion = obj.get("completion_tokens").and_then(Value::as_u64);
-    let cached = obj
+    let raw_cached = obj
         .get("prompt_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| d.get("cached_tokens"))
@@ -2736,7 +2810,7 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         .or_else(|| obj.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
         .or_else(|| obj.get("cached_tokens").and_then(Value::as_u64))
         .or_else(|| obj.get("cache_read_input_tokens").and_then(Value::as_u64));
-    let cache_write = obj
+    let raw_cache_write = obj
         .get("prompt_tokens_details")
         .and_then(Value::as_object)
         .and_then(|d| {
@@ -2747,7 +2821,23 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         .or_else(|| {
             obj.get("cache_created_input_tokens")
                 .and_then(Value::as_u64)
-        });
+        })
+        .or_else(|| {
+            obj.get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| obj.get("cache_write_input_tokens").and_then(Value::as_u64));
+    let miss = obj.get("prompt_cache_miss_tokens").and_then(Value::as_u64);
+    let breakdown = super::shared::resolve_input_cache_breakdown(
+        obj.get("prompt_tokens").and_then(Value::as_u64),
+        raw_cached,
+        raw_cache_write,
+        miss,
+    );
+    let input = breakdown.input;
+    let cached = breakdown.cached;
+    let cache_write = breakdown.cache_write;
+    let non_cached = breakdown.non_cached;
     let reasoning = obj
         .get("completion_tokens_details")
         .and_then(Value::as_object)
@@ -2761,7 +2851,6 @@ fn map_usage(obj: Map<String, Value>, metadata_key: &str, copilot_nano_aiu: Opti
         }
         _ => completion,
     };
-    let non_cached = subtract_tokens(input, sum_tokens(cached, cache_write));
     let total = reported_total.or_else(|| sum_tokens(input, output));
     let cost = obj
         .get("cost")

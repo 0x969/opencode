@@ -31,8 +31,8 @@ use crate::protocols::openai_freeform::{self, CustomToolSpec};
 use crate::protocols::responses_reasoning::{Channel, ReasoningText};
 use crate::protocols::shared::{
     adds_tools, apply_openai_request_ttl, effort_update, flatten_tools, json_number_f64,
-    mint_item_id, prompt_cache_key, reported_billing, resolve_effort_updates, subtract_tokens,
-    sum_tokens, tool_call_from_json_text, tool_result_text, tools_update, total_tokens,
+    mint_item_id, prompt_cache_key, reported_billing, resolve_effort_updates,
+    tool_call_from_json_text, tool_result_text, tools_update, total_tokens,
 };
 use crate::schema::events::{
     EventStream, FinishEvent, RawEvent, ReasoningDeltaEvent, ReasoningEndEvent,
@@ -3664,22 +3664,17 @@ pub(crate) fn map_usage(
     frames: &[Option<&Value>],
 ) -> Option<Usage> {
     let obj = raw?.as_object()?;
-    let input_tokens = obj.get("input_tokens").and_then(Value::as_u64);
+    let breakdown = super::shared::extract_responses_input_breakdown(obj);
+    let input_tokens = breakdown.input;
+    let cached = breakdown.cached;
+    let cache_write = breakdown.cache_write;
+    let non_cached = breakdown.non_cached;
     let output_tokens = obj.get("output_tokens").and_then(Value::as_u64);
     let total_reported = obj.get("total_tokens").and_then(Value::as_u64);
-    let cached = obj
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
-    let cache_write = obj
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cache_write_tokens"))
-        .and_then(Value::as_u64);
     let reasoning = obj
         .get("output_tokens_details")
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64);
-    let non_cached = subtract_tokens(input_tokens, sum_tokens(cached, cache_write));
     let total = total_tokens(input_tokens, output_tokens, total_reported);
     let frame_refs: Vec<&Value> = frames.iter().flatten().copied().collect();
     let cost = reported_billing(obj, &frame_refs);

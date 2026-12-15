@@ -15,6 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Bedrock Converse:** user messages and tool results now accept inline video and `s3://` video URLs.
 - **Persistent reasoning on OpenAI Responses (experimental):** `OpenAiResponsesOptions::persistent_reasoning(PersistentReasoning::new("24h"))` turns on OpenAI's persistent reasoning (beta). Requests and `/responses/compact` send `reasoning.experimental.persistent` without an effort, add the hosted `clock` tool, and reject `truncation: "auto"`. The `reasoning_deadline`, `current_time_reminder`, `clock_call` and `clock_call_output` items decode as provider-executed tool calls whose results keep the whole item for stateless replay (and drop when persistent reasoning is off). `incomplete_details.reason: "reasoning_deadline_exceeded"` maps to `FinishReason::Stop` (or `FinishReason::ToolCalls` when a function call completed) with the raw reason preserved.
 
+### Changed
+
+- **OpenAI Chat & Responses cache parity:** native Chat Completions models with `capabilities.system_updates == Some(true)` (such as DeepSeek V4.1-Flash and DeepSeek V4-Pro) emit mid-conversation system updates as standalone `role: "system"` messages (preserving prefix caches without splitting tool calls), and Chat + Responses usage mapping (including OpenAI Responses and Decisions) parses `prompt_cache_miss_tokens` / `cache_creation_input_tokens` with safe nonnegative clamping.
+
 ### Fixed
 
 - **OpenRouter:** replay `reasoning` and `reasoning_details` after tool calls even when the model declares `reasoning_content`.

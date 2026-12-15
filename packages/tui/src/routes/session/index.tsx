@@ -2087,6 +2087,7 @@ function TurnTokenUsage(props: {
         message.tokens.cache.write
       if (total === 0) return []
       const newTokens = total - message.tokens.cache.read
+      const cacheHit = SessionTurn.cacheHitPercent(message.tokens)
       const currentCache = { read: message.tokens.cache.read, model: message.model }
       const reuseDrop = cacheReuseDrop(previousCache, currentCache)
       previousCache = currentCache
@@ -2096,6 +2097,7 @@ function TurnTokenUsage(props: {
           tools: verbose() ? message.content.filter((part) => part.type === "tool") : [],
           newTokens,
           cached: message.tokens.cache.read,
+          cacheHit: cacheHit === undefined ? "—" : `${cacheHit}%`,
           total,
           reuseDrop,
         },
@@ -2106,6 +2108,7 @@ function TurnTokenUsage(props: {
     step: Math.max("Step".length, ...steps().map((item) => item.finish.length)),
     newTokens: Math.max("New".length, ...steps().map((item) => item.newTokens.toLocaleString().length)),
     cached: Math.max("Cached".length, ...steps().map((item) => item.cached.toLocaleString().length)),
+    cacheHit: Math.max("Hit".length, ...steps().map((item) => item.cacheHit.length)),
     total: Math.max("Total".length, ...steps().map((item) => item.total.toLocaleString().length)),
   }))
   const summary = createMemo(() => {
@@ -2115,6 +2118,7 @@ function TurnTokenUsage(props: {
       count: items.length,
       latestNewTokens: latest?.newTokens ?? 0,
       latestCached: latest?.cached ?? 0,
+      latestCacheHit: latest?.cacheHit,
       latestTotal: latest?.total ?? 0,
       reuseDrops: items.filter((item) => item.reuseDrop !== undefined).length,
     }
@@ -2136,7 +2140,8 @@ function TurnTokenUsage(props: {
             <span style={{ attributes: TextAttributes.BOLD }}>Tokens</span>
             <span>
               : {summary().count} {summary().count === 1 ? "step" : "steps"} · latest:{" "}
-              {summary().latestNewTokens.toLocaleString()} new · {summary().latestCached.toLocaleString()} cached ·{" "}
+              {summary().latestNewTokens.toLocaleString()} new · {summary().latestCached.toLocaleString()} cached
+              {summary().latestCacheHit && summary().latestCacheHit !== "—" ? ` (${summary().latestCacheHit})` : ""} ·{" "}
               {summary().latestTotal.toLocaleString()} total
             </span>
             <Show when={summary().reuseDrops > 0}>
@@ -2155,6 +2160,8 @@ function TurnTokenUsage(props: {
               {"  "}
               {"Cached".padStart(columns().cached)}
               {"  "}
+              {"Hit".padStart(columns().cacheHit)}
+              {"  "}
               {"Total".padStart(columns().total)}
             </text>
           </box>
@@ -2168,6 +2175,8 @@ function TurnTokenUsage(props: {
                   </span>
                   {"  "}
                   {item.cached.toLocaleString().padStart(columns().cached)}
+                  {"  "}
+                  {item.cacheHit.padStart(columns().cacheHit)}
                   {"  "}
                   {item.total.toLocaleString().padStart(columns().total)}
                 </text>
@@ -3700,6 +3709,11 @@ function WebSearch(props: ToolProps) {
   )
 }
 
+const subagentMoney = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+})
+
 function Subagent(props: ToolProps) {
   const { navigate } = useRoute()
   const data = useData()
@@ -3718,6 +3732,15 @@ function Subagent(props: ToolProps) {
     return props.part.state.status === "running" || Boolean(id && data.session.status(id) === "running")
   })
 
+  const cost = createMemo(() => {
+    const id = sessionID()
+    if (!id) return 0
+    const own = data.session.ownCost?.(id) ?? data.session.cost(id)
+    const sub = data.session.subagentCost?.(id) ?? 0
+    return own + sub
+  })
+  const costLabel = createMemo(() => (cost() > 0 ? subagentMoney.format(cost()) : undefined))
+
   return (
     <InlineTool
       icon={isRunning() ? "│" : continuation() ? "↳" : props.part.state.status === "completed" ? "✓" : "│"}
@@ -3731,7 +3754,7 @@ function Subagent(props: ToolProps) {
         if (id) navigate({ type: "session", sessionID: id })
       }}
     >
-      {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}`}
+      {`${continuation() ? "Continue subagent" : `${Locale.titlecase(stringValue(props.input.agent) ?? stringValue(props.input.subagent_type) ?? "General")} Subagent`} — ${description() ?? "Subagent"}${model() ? ` · ${model()}` : ""}${costLabel() ? ` · ${costLabel()}` : ""}`}
     </InlineTool>
   )
 }

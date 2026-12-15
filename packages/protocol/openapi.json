@@ -29472,6 +29472,15 @@
           "tokens": {
             "$ref": "#/components/schemas/TokenUsage.Info"
           },
+          "experimental": {
+            "type": "object",
+            "properties": {
+              "subagents": {
+                "$ref": "#/components/schemas/Session.SubagentUsage"
+              }
+            },
+            "additionalProperties": false
+          },
           "outcome": {
             "type": "string",
             "enum": ["succeeded", "failed", "interrupted"]
@@ -30481,6 +30490,24 @@
           }
         },
         "required": ["type", "message"],
+        "additionalProperties": false
+      },
+      "Session.SubagentUsage": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "cost": {
+            "$ref": "#/components/schemas/Money.USD"
+          },
+          "tokens": {
+            "$ref": "#/components/schemas/TokenUsage.Info"
+          }
+        },
+        "required": ["count", "cost", "tokens"],
         "additionalProperties": false
       },
       "SessionActive": {
@@ -37737,6 +37764,15 @@
               },
               "tokens": {
                 "$ref": "#/components/schemas/TokenUsage.Info"
+              },
+              "experimental": {
+                "type": "object",
+                "properties": {
+                  "subagents": {
+                    "$ref": "#/components/schemas/Session.SubagentUsage"
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "required": ["sessionID", "cost", "tokens"],

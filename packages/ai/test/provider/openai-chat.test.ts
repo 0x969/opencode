@@ -2603,4 +2603,150 @@ describe("OpenAI Chat route", () => {
       expect(events.map((event) => event.type)).toEqual(["text-start"])
     }),
   )
+
+  it.effect("emits standalone system messages when capabilities.systemUpdates is true to preserve prompt-cache prefix", () =>
+    Effect.gen(function* () {
+      const deepseekModel = {
+        ...model,
+        capabilities: { ...model.capabilities, systemUpdates: true },
+      }
+      const step1 = yield* compileRequest(
+        ai.request({
+          model: deepseekModel,
+          messages: [Message.user("Before.")],
+        }),
+      )
+      const step2 = yield* compileRequest(
+        ai.request({
+          model: deepseekModel,
+          messages: [Message.user("Before."), Message.system("New instructions."), Message.assistant("After.")],
+        }),
+      )
+
+      // Message 0 stays byte-for-byte identical across steps instead of merging the update backwards into it.
+      expect(step2.body.messages[0]).toEqual(step1.body.messages[0])
+      expect(step2.body.messages).toEqual([
+        { role: "user", content: "Before." },
+        { role: "system", content: "New instructions." },
+        { role: "assistant", content: "After." },
+      ])
+    }),
+  )
+
+  it.effect("parses DeepSeek prompt_cache_hit_tokens, prompt_cache_miss_tokens, cache_creation_input_tokens, and clamps over-reported cache reads", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        deltaChunk({ role: "assistant", content: "ok" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          prompt_tokens: 1000,
+          completion_tokens: 50,
+          total_tokens: 1050,
+          prompt_cache_hit_tokens: 950,
+          prompt_cache_miss_tokens: 50,
+        }),
+      )
+      const result = yield* ai.generate(request).pipe(Effect.provide(fixedResponse(body)))
+      expect(result.usage?.inputTokens).toBe(1000)
+      expect(result.usage?.cacheReadInputTokens).toBe(950)
+      expect(result.usage?.nonCachedInputTokens).toBe(50)
+
+      // When prompt_tokens is omitted, derive input from hit + miss.
+      const missOnlyBody = sseEvents(
+        deltaChunk({ role: "assistant", content: "ok" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          completion_tokens: 20,
+          prompt_cache_hit_tokens: 800,
+          prompt_cache_miss_tokens: 200,
+        }),
+      )
+      const missOnly = yield* ai.generate(request).pipe(Effect.provide(fixedResponse(missOnlyBody)))
+      expect(missOnly.usage?.inputTokens).toBe(1000)
+      expect(missOnly.usage?.cacheReadInputTokens).toBe(800)
+      expect(missOnly.usage?.nonCachedInputTokens).toBe(200)
+
+      // Clamp over-reported cache reads and parse prompt_tokens_details.cache_creation_input_tokens.
+      const clampedBody = sseEvents(
+        deltaChunk({ role: "assistant", content: "ok" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          prompt_tokens: 500,
+          completion_tokens: 10,
+          prompt_tokens_details: { cached_tokens: 600, cache_creation_input_tokens: 100 },
+        }),
+      )
+      const clamped = yield* ai.generate(request).pipe(Effect.provide(fixedResponse(clampedBody)))
+      expect(clamped.usage?.cacheReadInputTokens).toBe(500)
+      expect(clamped.usage?.cacheWriteInputTokens).toBe(0)
+      expect(clamped.usage?.nonCachedInputTokens).toBe(0)
+
+      const partialBody = sseEvents(
+        deltaChunk({ role: "assistant", content: "ok" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          completion_tokens: 15,
+          cache_read_input_tokens: 800,
+          cache_creation_input_tokens: 200,
+        }),
+      )
+      const partial = yield* ai.generate(request).pipe(Effect.provide(fixedResponse(partialBody)))
+      expect(partial.usage?.inputTokens).toBeUndefined()
+      expect(partial.usage?.cacheReadInputTokens).toBe(800)
+      expect(partial.usage?.cacheWriteInputTokens).toBe(200)
+
+      const messyBody = sseEvents(
+        deltaChunk({ role: "assistant", content: "ok" }),
+        deltaChunk({}, "stop"),
+        usageChunk({
+          prompt_tokens: 100,
+          completion_tokens: 10,
+          cache_creation_input_tokens: "not-a-number" as unknown as number,
+          cached_tokens: -20,
+        }),
+      )
+      const messy = yield* ai.generate(request).pipe(Effect.provide(fixedResponse(messyBody)))
+      expect(messy.usage?.inputTokens).toBe(100)
+      expect(messy.usage?.cacheReadInputTokens).toBeUndefined()
+      expect(messy.usage?.cacheWriteInputTokens).toBeUndefined()
+      expect(messy.usage?.nonCachedInputTokens).toBe(100)
+    }),
+  )
+
+  it.effect("defers mid-conversation system updates across pending tool calls and skips non-native gateway families", () =>
+    Effect.gen(function* () {
+      const deepseekModel: LanguageModel = {
+        ...model,
+        id: "deepseek-v4.1-flash",
+        capabilities: { ...model.capabilities, systemUpdates: true },
+      }
+      const toolSeq = yield* compileRequest(
+        ai.request({
+          model: deepseekModel,
+          messages: [
+            Message.user("Check file"),
+            Message.assistant([ToolCallPart.make({ id: "call_1", name: "read", input: { path: "a.ts" } })]),
+            Message.system("Background reminder."),
+            Message.tool([{ id: "call_1", name: "read", result: { type: "text", value: "ok" } }]),
+          ],
+        }),
+      )
+      expect(toolSeq.body.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "system"])
+
+      for (const gwID of ["anthropic/claude-sonnet-5", "google/gemini-3-pro", "mistral-large-latest"]) {
+        const gwModel: LanguageModel = {
+          ...model,
+          id: gwID,
+          capabilities: { ...model.capabilities, systemUpdates: true },
+        }
+        const gwReq = yield* compileRequest(
+          ai.request({
+            model: gwModel,
+            messages: [Message.user("Hi"), Message.system("Update"), Message.assistant("Ok")],
+          }),
+        )
+        expect(gwReq.body.messages.filter((m) => m.role === "system")).toHaveLength(0)
+      }
+    }),
+  )
 })

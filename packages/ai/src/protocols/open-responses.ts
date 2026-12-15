@@ -303,11 +303,18 @@ export type OpenResponsesBody = CoreBody & { readonly stream: true }
 export const OpenResponsesUsage = Schema.StructWithRest(
   Schema.Struct({
     input_tokens: lenient(Schema.Number),
+    cached_tokens: lenient(Schema.Number),
+    prompt_cache_hit_tokens: lenient(Schema.Number),
+    prompt_cache_miss_tokens: lenient(Schema.Number),
+    cache_read_input_tokens: lenient(Schema.Number),
+    cache_creation_input_tokens: lenient(Schema.Number),
+    cache_write_tokens: lenient(Schema.Number),
     input_tokens_details: optionalNull(
       Schema.StructWithRest(
         Schema.Struct({
           cached_tokens: lenient(Schema.Number),
           cache_write_tokens: lenient(Schema.Number),
+          cache_creation_input_tokens: lenient(Schema.Number),
         }),
         [JsonObject],
       ),
@@ -964,18 +971,29 @@ export const mapUsage = (
   ...frames: ReadonlyArray<unknown>
 ) => {
   if (!usage) return undefined
-  const cached = usage.input_tokens_details?.cached_tokens
-  const cacheWrite = usage.input_tokens_details?.cache_write_tokens
-  const reasoning = usage.output_tokens_details?.reasoning_tokens
-  const nonCached = ProviderShared.subtractTokens(usage.input_tokens, ProviderShared.sumTokens(cached, cacheWrite))
+  const { input, cached, cacheWrite, nonCached } = ProviderShared.resolveInputCacheBreakdown({
+    input: usage.input_tokens,
+    cached:
+      ProviderShared.nonNegativeToken(usage.input_tokens_details?.cached_tokens) ??
+      ProviderShared.nonNegativeToken(usage.prompt_cache_hit_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cached_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_read_input_tokens),
+    cacheWrite:
+      ProviderShared.nonNegativeToken(usage.input_tokens_details?.cache_write_tokens) ??
+      ProviderShared.nonNegativeToken(usage.input_tokens_details?.cache_creation_input_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_write_tokens) ??
+      ProviderShared.nonNegativeToken(usage.cache_creation_input_tokens),
+    miss: usage.prompt_cache_miss_tokens,
+  })
+  const reasoning = ProviderShared.nonNegativeToken(usage.output_tokens_details?.reasoning_tokens)
   return new Usage({
-    inputTokens: usage.input_tokens,
+    inputTokens: input,
     outputTokens: usage.output_tokens,
     nonCachedInputTokens: nonCached,
     cacheReadInputTokens: cached,
     cacheWriteInputTokens: cacheWrite,
     reasoningTokens: reasoning,
-    totalTokens: ProviderShared.totalTokens(usage.input_tokens, usage.output_tokens, usage.total_tokens),
+    totalTokens: ProviderShared.totalTokens(input, usage.output_tokens, usage.total_tokens),
     ...ProviderShared.reportedBilling(usage, ...frames),
     native: { [metadataKey]: usage },
   })
