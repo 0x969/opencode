@@ -730,9 +730,9 @@ fn highlights_open_once_after_an_update_into_an_idle_home() {
     app.wait_until(Duration::from_millis(300), || app.text().contains("What's new"));
     assert!(!app.text().contains("What's new"), "{}", app.text());
 
-    // A development build neither shows them nor records itself as seen.
-    let dev = highlights::Release { version: "0.0.0-dev-1".to_owned(), ..release.clone() };
-    highlights::startup(&tui, &dev, false);
+    // A local or PR build neither shows them nor records itself as seen.
+    let pr = highlights::Release { version: "0.0.0-pr-1".to_owned(), ..release.clone() };
+    highlights::startup(&tui, &pr, false);
     app.wait_until(Duration::from_millis(300), || app.text().contains("What's new"));
     assert!(!app.text().contains("What's new"), "{}", app.text());
 

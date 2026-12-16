@@ -184,4 +184,17 @@ mod tests {
         let storage = opencode_local::storage::Storage::new(state.path(), "latest").unwrap();
         assert!(!claim(&storage, &input("2.0.27", 5, true)).unwrap());
     }
+
+    #[test]
+    fn dev_versions_show_or_record_while_pr_and_local_builds_do_nothing() {
+        assert_eq!(decide(&input("0.0.0-dev-1467", 3, true), None), Decision::Show);
+        assert_eq!(decide(&input("0.0.0-dev-1467", 3, false), None), Decision::Record);
+        assert_eq!(decide(&input("0.0.0-dev-1467", 3, true), Some("0.0.0-dev-1466")), Decision::Show);
+        assert_eq!(decide(&input("0.0.0-dev-1467", 0, true), Some("0.0.0-dev-1466")), Decision::Record);
+        assert_eq!(decide(&input("0.0.0-dev-1467.2", 2, true), Some("0.0.0-dev-1467")), Decision::Show);
+        assert_eq!(decide(&input("0.0.0-dev-1467", 3, true), Some("0.0.0-dev-1467")), Decision::None);
+        assert_eq!(decide(&input("0.0.0-dev-1467", 3, true), Some("0.0.0-dev-1468")), Decision::None);
+        assert_eq!(decide(&input("0.0.0-pr-1467", 3, true), None), Decision::None);
+        assert_eq!(decide(&input("local", 3, true), None), Decision::None);
+    }
 }
