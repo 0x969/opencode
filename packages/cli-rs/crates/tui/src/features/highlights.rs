@@ -94,13 +94,13 @@ pub enum Decision {
     None,
 }
 
-/// `decide`: only stable versions count.
+/// `decide`: only stable and dev release versions count.
 pub fn decide(input: &Input, seen: Option<&str>) -> Decision {
-    let Some(current) = stable(&input.version) else { return Decision::None };
-    let seen = seen.and_then(stable);
+    let Some(current) = release_version(&input.version) else { return Decision::None };
+    let seen = seen.and_then(release_version).filter(|parsed| parsed.0 == current.0);
     match seen {
         None if !input.history => return Decision::Record,
-        Some(seen) if current <= seen => return Decision::None,
+        Some(seen) if current.1 <= seen.1 => return Decision::None,
         _ => {}
     }
     if input.count > 0 { Decision::Show } else { Decision::Record }
@@ -127,18 +127,35 @@ pub fn claim(storage: &opencode_local::storage::Storage, input: &Input) -> Resul
     Ok(action == Decision::Show)
 }
 
-/// `major.minor.patch` of a stable version, compared part by part.
-fn stable(version: &str) -> Option<[u64; 3]> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    Latest,
+    Dev,
+}
+
+/// Comparable `(channel, parts)` for `major.minor.patch` or `0.0.0-dev-<run>[.<attempt>]`.
+fn release_version(version: &str) -> Option<(Channel, [u64; 3])> {
+    if let Some(rest) = version.strip_prefix("0.0.0-dev-") {
+        let mut parts = rest.split('.');
+        let run = parse_digits(parts.next()?)?;
+        let attempt = match parts.next() {
+            Some(raw) => parse_digits(raw)?,
+            None => 1,
+        };
+        return parts.next().is_none().then_some((Channel::Dev, [run, attempt, 0]));
+    }
     let mut parts = version.split('.');
     let mut out = [0; 3];
     for part in &mut out {
-        let text = parts.next()?;
-        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        *part = text.parse().ok()?;
+        *part = parse_digits(parts.next()?)?;
     }
-    parts.next().is_none().then_some(out)
+    parts.next().is_none().then_some((Channel::Latest, out))
+}
+
+fn parse_digits(text: &str) -> Option<u64> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 
 #[cfg(test)]

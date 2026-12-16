@@ -224,6 +224,53 @@ jobs:
           name: models-catalog
           path: ${{ runner.temp }}/models-catalog
 
+  # Resolves release notes for CLI/TUI and Desktop: reviewed dispatch notes on latest, or fail-open automatic
+  # What's New highlights on dev/pr outside the release environment (GitHub-hosted runner, sparse checkout, no tools).
+  release-notes:
+    needs: [plan, plan-engines, tag]
+    if: ${{ !cancelled() && !failure() && needs.plan.result == 'success' && needs.plan.outputs.set_staging != 'true' && needs.plan-engines.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env: *env
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - name: Check out release notes script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.tag.outputs.sha || github.sha }}
+          fetch-depth: ${{ needs.plan.outputs.channel == 'latest' && 1 || 0 }}
+          filter: blob:none
+          sparse-checkout: |
+            /.github/release/
+            /packages/script/src/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Stage reviewed stable release notes
+        if: needs.plan.outputs.channel == 'latest'
+        env:
+          INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-notes"
+          printf '%s\n' "$INPUT_RELEASE_NOTES" > "$RUNNER_TEMP/release-notes/notes.md"
+          printf '[]\n' > "$RUNNER_TEMP/release-notes/highlights.json"
+      - name: Set up Bun
+        if: needs.plan.outputs.channel != 'latest'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Generate dev release highlights
+        if: needs.plan.outputs.channel != 'latest'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: bun packages/script/src/dev-highlights.ts --outdir "$RUNNER_TEMP/release-notes"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes
+
   # Stages the Windows helper executables (rg.exe, opencode-pty.exe) so sign-windows-helpers can
   # Authenticode-sign them before build-cli and build-node embed them inside opencode.exe.
   build-windows-helpers:
@@ -301,8 +348,8 @@ jobs:
   # Compiles the CLI for all platforms, packs npm tarballs and Linux archives (splitting macOS/Windows tarballs for
   # OS signing), and on latest packs the OCI image without re-downloading build-cli across VMs.
   build-cli:
-    needs: [plan, tag, models-catalog, sign-windows-helpers, build-web]
-    if: ${{ !cancelled() && !failure() && needs.models-catalog.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    needs: [plan, tag, models-catalog, release-notes, sign-windows-helpers, build-web]
+    if: ${{ !cancelled() && !failure() && needs.models-catalog.result == 'success' && needs.release-notes.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     env: *env
@@ -321,12 +368,13 @@ jobs:
         with:
           bun-version: 1.4.4
           cache: "false"
-      - name: Download verified models catalog, signed Windows helpers, and Rune Web
+      - name: Download verified models catalog, release notes, signed Windows helpers, and Rune Web
         uses: ./.github/release/download
         with:
-          pattern: "{models-catalog,sign-windows-helpers,build-web}"
+          pattern: "{models-catalog,release-notes,sign-windows-helpers,build-web}"
           digests: >-
             models-catalog=${{ needs.models-catalog.outputs.digest }}
+            release-notes=${{ needs.release-notes.outputs.digest }}
             sign-windows-helpers=${{ needs.sign-windows-helpers.outputs.digest }}
             build-web=${{ needs.build-web.outputs.digest }}
           require-digests: "true"
@@ -338,7 +386,7 @@ jobs:
           OPENCODE_MODELS_SNAPSHOT: ${{ runner.temp }}/in/models-catalog/api.json
           OPENCODE_SIGNED_HELPERS_DIR: ${{ runner.temp }}/in/sign-windows-helpers
           OPENCODE_WEB_DIR: ${{ runner.temp }}/in/build-web
-          OPENCODE_RELEASE_NOTES: ${{ needs.plan.outputs.channel == 'latest' && inputs.release_notes || '' }}
+          OPENCODE_RELEASE_NOTES_FILE: ${{ runner.temp }}/in/release-notes/notes.md
           GH_TOKEN: ${{ github.token }} # read-only; raises the rate limit for Bun release downloads
       - name: Verify bundled models catalog
         run: bun packages/cli/script/catalog-smoke.ts packages/cli/dist/cli-linux-x64/bin/opencode
@@ -415,8 +463,8 @@ jobs:
           compression-level: "0"
 
   build-node:
-    needs: [plan, tag, models-catalog, sign-windows-helpers, build-web]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.node == 'true' && needs.models-catalog.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
+    needs: [plan, tag, models-catalog, release-notes, sign-windows-helpers, build-web]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.node == 'true' && needs.models-catalog.result == 'success' && needs.release-notes.result == 'success' && needs.sign-windows-helpers.result == 'success' && needs.build-web.result == 'success' && (needs.plan.outputs.channel != 'latest' || needs.tag.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -450,12 +498,13 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "26.4.0"
-      - name: Download verified catalog, Rune Web, and Windows helpers
+      - name: Download verified catalog, release notes, Rune Web, and Windows helpers
         uses: ./.github/release/download
         with:
-          pattern: ${{ startsWith(matrix.target, 'windows') && '{models-catalog,sign-windows-helpers,build-web}' || '{models-catalog,build-web}' }}
+          pattern: ${{ startsWith(matrix.target, 'windows') && '{models-catalog,release-notes,sign-windows-helpers,build-web}' || '{models-catalog,release-notes,build-web}' }}
           digests: >-
             models-catalog=${{ needs.models-catalog.outputs.digest }}
+            release-notes=${{ needs.release-notes.outputs.digest }}
             build-web=${{ needs.build-web.outputs.digest }}
             ${{ startsWith(matrix.target, 'windows') && format('sign-windows-helpers={0}', needs.sign-windows-helpers.outputs.digest) || '' }}
           require-digests: "true"
@@ -467,6 +516,7 @@ jobs:
           OPENCODE_MODELS_SNAPSHOT: ${{ runner.temp }}/in/models-catalog/api.json
           OPENCODE_SIGNED_HELPERS_DIR: ${{ startsWith(matrix.target, 'windows') && format('{0}/in/sign-windows-helpers', runner.temp) || '' }}
           OPENCODE_WEB_DIR: ${{ runner.temp }}/in/build-web
+          OPENCODE_RELEASE_NOTES_FILE: ${{ runner.temp }}/in/release-notes/notes.md
       - name: Smoke test Node CLI
         if: matrix.target != 'windows-arm64'
         working-directory: packages/cli
@@ -1345,8 +1395,8 @@ jobs:
           fi
 
   publish-desktop:
-    needs: [plan, plan-engines, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, desktop-deltas, publish-cli, publish-engines]
-    if: ${{ !cancelled() && !failure() && needs.publish-cli.result == 'success' && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || needs.publish-engines.result == 'success') }}
+    needs: [plan, plan-engines, release-notes, build-desktop-linux, sign-desktop-macos, sign-desktop-windows-app, sign-desktop-windows, desktop-deltas, publish-cli, publish-engines]
+    if: ${{ !cancelled() && !failure() && needs.release-notes.result == 'success' && needs.publish-cli.result == 'success' && ((needs.plan-engines.outputs.browser_engine != 'true' && needs.plan-engines.outputs.office_engine != 'true') || needs.publish-engines.result == 'success') }}
     concurrency:
       group: release-desktop-${{ needs.plan.outputs.dry_run == 'true' && format('dry-run-{0}', github.run_id) || needs.plan.outputs.channel }}
       cancel-in-progress: false
@@ -1361,7 +1411,7 @@ jobs:
       - name: Download verified desktop artifacts
         uses: ./.github/release/download
         with:
-          pattern: "{sign-desktop-macos-*,sign-desktop-windows-zst-*,sign-desktop-windows-zip,sign-desktop-windows,build-desktop-linux-*,desktop-deltas}"
+          pattern: "{sign-desktop-macos-*,sign-desktop-windows-zst-*,sign-desktop-windows-zip,sign-desktop-windows,build-desktop-linux-*,desktop-deltas,release-notes}"
           digests: >-
             sign-desktop-macos-arm64=${{ needs.sign-desktop-macos.outputs.digest_arm64 }}
             sign-desktop-macos-x64=${{ needs.sign-desktop-macos.outputs.digest_x64 }}
@@ -1372,6 +1422,7 @@ jobs:
             build-desktop-linux-x64=${{ needs.build-desktop-linux.outputs.digest_x64 }}
             build-desktop-linux-arm64=${{ needs.build-desktop-linux.outputs.digest_arm64 }}
             desktop-deltas=${{ needs.desktop-deltas.outputs.digest }}
+            release-notes=${{ needs.release-notes.outputs.digest }}
           require-digests: "true"
       - *configure-release-role
       - *cloudflare-token

@@ -125,6 +125,7 @@ cmd_revoke() {
                 version: $next.version,
                 metadata: {
                   notes_url: ($next.notes_url // (if $ch == "latest" then "https://github.com/anomalyco/opencode/releases/tag/v" + $next.version else "https://github.com/anomalyco/opencode" end)),
+                  highlights: (if ($next.highlights | type) == "array" then $next.highlights else [] end),
                   rollout_percent: 100,
                   revoked_versions: $rev,
                   targets: ($next.targets | with_entries(.value |= del(.patches))),
@@ -223,7 +224,12 @@ cmd_publish() {
   fi
   if [ "$feed_kind" = rune ]; then
     jq -c --arg cur "$OPENCODE_VERSION" '
-      ([{version: .version, targets: .metadata.targets, files: .metadata.files, manifests: .metadata.manifests, notes_url: .metadata.notes_url}]
+      def valid_highlights:
+        type == "array" and length <= 5
+        and all(.[]; type == "object" and (keys - ["title", "description"] | length == 0)
+          and (.title | type == "string" and length > 0 and length <= 80)
+          and (.description | type == "string" and length > 0 and length <= 320));
+      ([{version: .version, targets: .metadata.targets, files: .metadata.files, manifests: .metadata.manifests, notes_url: .metadata.notes_url, highlights: .metadata.highlights}]
        + ((.metadata.history // []) | if type == "array" then map(select(type == "object" and (.version | type == "string") and (.targets | type == "object"))) else [] end))
       | reduce .[] as $e ({seen: [$cur], out: []};
           if (.seen | index($e.version) != null) then .
@@ -232,6 +238,7 @@ cmd_publish() {
             + (if ($e.files | type) == "object" then {files: $e.files} else {} end)
             + (if ($e.manifests | type) == "object" then {manifests: $e.manifests} else {} end)
             + (if ($e.notes_url | type) == "string" then {notes_url: $e.notes_url} else {} end)
+            + (if ($e.highlights | valid_highlights) then {highlights: $e.highlights} else {} end)
           ])} end)
       | .out[:8]
     ' "$live" > "$work/history.json"
@@ -404,12 +411,30 @@ NODE_EOF
     --argjson larm "$(feed_manifest "$rollout_percent" "$date_str" "$lin_arm64_app" "$lin_arm64_deb" "$lin_arm64_rpm")" \
     '{"desktop.yml": $win, "desktop-mac.yml": $mac, "desktop-linux.yml": $lin, "desktop-linux-arm64.yml": $larm}' > "$work/manifests.json"
 
+  printf '[]\n' > "$work/highlights.json"
+  local raw_highlights="$in_dir/release-notes/highlights.json"
+  if [ -s "$raw_highlights" ]; then
+    if jq -e '
+      type == "array" and length <= 5
+      and all(.[];
+        type == "object"
+        and (keys - ["title", "description"] | length == 0)
+        and (.title | type == "string" and length > 0 and length <= 80)
+        and (.description | type == "string" and length > 0 and length <= 320)
+      )
+    ' "$raw_highlights" > /dev/null 2>&1; then
+      jq -c '.' "$raw_highlights" > "$work/highlights.json"
+    else
+      echo "::warning::Ignoring malformed release-notes/highlights.json; falling back to []" >&2
+    fi
+  fi
+
   notes_url="https://github.com/anomalyco/opencode"
   [ "$OPENCODE_CHANNEL" != latest ] || notes_url="https://github.com/anomalyco/opencode/releases/tag/v$OPENCODE_VERSION"
   jq -n --arg notes_url "$notes_url" --argjson rollout_percent "$rollout_percent" \
     --slurpfile revoked "$work/revoked.json" --slurpfile targets "$work/targets.json" --slurpfile history "$work/history.json" \
-    --slurpfile files "$work/files.json" --slurpfile manifests "$work/manifests.json" \
-    '{notes_url: $notes_url, rollout_percent: $rollout_percent, revoked_versions: $revoked[0], targets: $targets[0], history: $history[0], files: $files[0], manifests: $manifests[0]}' > "$work/metadata.json"
+    --slurpfile files "$work/files.json" --slurpfile manifests "$work/manifests.json" --slurpfile highlights "$work/highlights.json" \
+    '{notes_url: $notes_url, highlights: $highlights[0], rollout_percent: $rollout_percent, revoked_versions: $revoked[0], targets: $targets[0], history: $history[0], files: $files[0], manifests: $manifests[0]}' > "$work/metadata.json"
   publish_update desktop opencode "@$work/metadata.json"
 }
 

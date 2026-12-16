@@ -32,7 +32,10 @@ const single = process.argv.includes("--single")
 const skipInstall = process.argv.includes("--skip-install")
 const skipWebUi = process.argv.includes("--skip-web-ui")
 const appArchiveOnly = process.argv.includes("--app-archive-only")
-const highlights = Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
+const releaseNotes =
+  process.env.OPENCODE_RELEASE_NOTES ||
+  (process.env.OPENCODE_RELEASE_NOTES_FILE ? await Bun.file(process.env.OPENCODE_RELEASE_NOTES_FILE).text() : undefined)
+const highlights = Script.channel === "latest" || Script.channel === "dev" ? embed(releaseNotes) : undefined
 const requestedArchive = process.env.OPENCODE_APP_ARCHIVE
 const archivePath = requestedArchive ? path.resolve(dir, requestedArchive) : undefined
 const requested = process.env.OPENCODE_TARGET

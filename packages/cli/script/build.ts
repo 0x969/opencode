@@ -36,7 +36,10 @@ const skipWebUi = process.argv.includes("--skip-web-ui")
 // For builds without network access that put their own rg on PATH, such as Nix.
 const skipRipgrep = process.argv.includes("--skip-ripgrep")
 const solidPlugin = createSolidTransformPlugin()
-const highlights = Script.preview ? undefined : embed(process.env.OPENCODE_RELEASE_NOTES)
+const releaseNotes =
+  process.env.OPENCODE_RELEASE_NOTES ||
+  (process.env.OPENCODE_RELEASE_NOTES_FILE ? await Bun.file(process.env.OPENCODE_RELEASE_NOTES_FILE).text() : undefined)
+const highlights = Script.channel === "latest" || Script.channel === "dev" ? embed(releaseNotes) : undefined
 const releaseAssets = new Map<string, Promise<Map<string, string>>>()
 const modelsSnapshot = modelsSnapshotPlugin(await bundledModelsSnapshot())
 

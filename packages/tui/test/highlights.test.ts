@@ -19,11 +19,23 @@ test("newer versions show highlights or record silently when there are none", ()
   expect(decide({ ...input, seen: "2.0.26", count: 0 })).toBe("record")
 })
 
-test("the same version, downgrades, and unstable versions do nothing", () => {
+test("dev channel builds show or record highlights across run numbers and attempts", () => {
+  const dev = { version: "0.0.0-dev-1467", count: 3, history: true }
+  expect(decide(dev)).toBe("show")
+  expect(decide({ ...dev, history: false })).toBe("record")
+  expect(decide({ ...dev, seen: "0.0.0-dev-1466" })).toBe("show")
+  expect(decide({ ...dev, seen: "0.0.0-dev-1466", count: 0 })).toBe("record")
+  expect(decide({ ...dev, version: "0.0.0-dev-1467.2", seen: "0.0.0-dev-1467" })).toBe("show")
+  expect(decide({ ...dev, seen: "0.0.0-dev-1467" })).toBe("none")
+  expect(decide({ ...dev, seen: "0.0.0-dev-1468" })).toBe("none")
+})
+
+test("the same version, downgrades, and local or PR versions do nothing", () => {
   expect(decide({ ...input, seen: "2.0.27" })).toBe("none")
   expect(decide({ ...input, seen: "2.0.28" })).toBe("none")
   expect(decide({ ...input, seen: "2.1.0", version: "2.0.30" })).toBe("none")
-  expect(decide({ ...input, version: "0.0.0-dev-123" })).toBe("none")
+  expect(decide({ ...input, version: "0.0.0-pr-123" })).toBe("none")
+  expect(decide({ ...input, version: "0.0.0-branch-feat-123" })).toBe("none")
   expect(decide({ ...input, version: "local" })).toBe("none")
 })
 

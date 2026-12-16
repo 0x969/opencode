@@ -8,7 +8,7 @@ declare const OPENCODE_RELEASE_HIGHLIGHTS: string
 const version = typeof OPENCODE_VERSION === "string" ? OPENCODE_VERSION : "local"
 const channel = typeof OPENCODE_CHANNEL === "string" ? OPENCODE_CHANNEL : "local"
 const artifact = typeof OPENCODE_ARTIFACT === "string" ? OPENCODE_ARTIFACT : "cli"
-// Stable release builds embed the release notes' Highlights; every other build has none.
+// Release and dev channel builds embed the release notes' Highlights; local and PR builds have none.
 const highlights =
   typeof OPENCODE_RELEASE_HIGHLIGHTS === "string"
     ? Option.getOrElse(

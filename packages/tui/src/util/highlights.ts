@@ -12,14 +12,15 @@ type State = { seen?: string }
 
 /**
  * Decides what to do with the current release's highlights: `show` opens the dialog and records the version,
- * `record` marks a version seen silently, and `none` leaves the state untouched. Only stable versions count.
+ * `record` marks a version seen silently, and `none` leaves the state untouched. Only stable and dev releases count.
  */
 export function decide(input: HighlightsInput & { readonly seen?: string }) {
-  const current = stable(input.version)
+  const current = releaseVersion(input.version)
   if (!current) return "none"
-  const seen = input.seen === undefined ? undefined : stable(input.seen)
+  const parsedSeen = input.seen === undefined ? undefined : releaseVersion(input.seen)
+  const seen = parsedSeen?.channel === current.channel ? parsedSeen : undefined
   if (!seen && !input.history) return "record"
-  if (seen && !newer(current, seen)) return "none"
+  if (seen && !newer(current.parts, seen.parts)) return "none"
   return input.count > 0 ? "show" : "record"
 }
 
@@ -38,11 +39,11 @@ export async function claim(storage: Storage, input: HighlightsInput) {
   return result.action === "show"
 }
 
-function stable(version: string) {
-  return version
-    .match(/^(\d+)\.(\d+)\.(\d+)$/)
-    ?.slice(1)
-    .map(Number)
+function releaseVersion(version: string) {
+  const stable = version.match(/^(\d+)\.(\d+)\.(\d+)$/)
+  if (stable) return { channel: "latest" as const, parts: stable.slice(1).map(Number) }
+  const dev = version.match(/^0\.0\.0-dev-(\d+)(?:\.(\d+))?$/)
+  if (dev) return { channel: "dev" as const, parts: [Number(dev[1]), dev[2] ? Number(dev[2]) : 1] }
 }
 
 function newer(current: number[], seen: number[]) {
